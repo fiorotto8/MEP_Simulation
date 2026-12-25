@@ -1,110 +1,68 @@
-#include "globals.hh"
-
-#include <vector>
-#include <chrono>
-
-// #include "G4RunManagerFactory.hh"
-#include "G4String.hh"
-
-#include "G4RunManager.hh"
-#include "G4VisExecutive.hh"
-#include "G4UImanager.hh"
-#include "G4UIExecutive.hh"
-
+// Orbital background on the MEP detector: energy deposited in the gas and in the GAGG veto.
+//   gpd3d             draw the detector (macros/vis.mac)
+//   gpd3d run.mac     run a macro
 #include "GPD3D_DetectorConstruction.hh"
+#include "GPD3D_EventAction.hh"
 #include "GPD3D_PrimaryGeneratorAction.hh"
 #include "GPD3D_RunAction.hh"
-#include "GPD3D_EventAction.hh"
-#include "GPD3D_SteppingAction.hh"
-#include "GPD3D_PhysicsList.hh"
 
-#include "Randomize.hh"
+#include "G4EmLivermorePolarizedPhysics.hh"
+#include "G4RunManagerFactory.hh"
+#include "G4StepLimiterPhysics.hh"
+#include "G4UIExecutive.hh"
+#include "G4UImanager.hh"
+#include "G4VUserActionInitialization.hh"
+#include "G4VisExecutive.hh"
+#include "Shielding.hh"
 
-using namespace std;
+#include <memory>
+
+class ActionInitialization : public G4VUserActionInitialization
+{
+public:
+  void BuildForMaster() const override
+  {
+    fSource = std::make_unique<GPD3D_PrimaryGeneratorAction>();
+    SetUserAction(new GPD3D_RunAction(fSource.get()));
+  }
+  void Build() const override
+  {
+    auto* source = new GPD3D_PrimaryGeneratorAction;
+    SetUserAction(source);
+    SetUserAction(new GPD3D_RunAction(source));
+    SetUserAction(new GPD3D_EventAction);
+  }
+
+private:
+  // The master thread generates nothing, but reads the /gpd3d/gen/ commands and describes the run.
+  mutable std::unique_ptr<GPD3D_PrimaryGeneratorAction> fSource;
+};
 
 int main(int argc, char** argv)
 {
-  auto start = std::chrono::high_resolution_clock::now();
-  G4cout << "Application starting..." << G4endl;
-
-  vector<G4String> macros;
-  G4bool interactive = false;
-
-  // Parse command line arguments
-  if (argc == 1) {
-    interactive = true; // default: interactive
-  } else {
-    for (int i = 1; i < argc; i++) {
-      G4String arg = argv[i];
-      if (arg == "-i" || arg == "--interactive") {
-        interactive = true;
-        continue;
-      } else {
-        macros.push_back(arg); // treat as macro file
-      }
-    }
+  if (argc > 2) {
+    G4cerr << "Usage: " << argv[0] << " [run.mac]" << G4endl;
+    return 2;
   }
+  std::unique_ptr<G4UIExecutive> session;
+  if (argc == 1) session = std::make_unique<G4UIExecutive>(argc, argv);
 
-  // If no macro is given, run the default visualization macro
-  if (interactive && macros.empty()) {
-    macros.push_back("macros/vis.mac");
-  }
+  std::unique_ptr<G4RunManager> runManager(G4RunManagerFactory::CreateRunManager());
+  runManager->SetUserInitialization(new GPD3D_DetectorConstruction);
+  // Physics of Xie et al. 2021 (IXPE background, Astropart. Phys. 128, 102566).
+  auto* physics = new Shielding(0);
+  physics->ReplacePhysics(new G4EmLivermorePolarizedPhysics(0));
+  physics->RegisterPhysics(new G4StepLimiterPhysics);  // applies the step limit set in the gas
+  runManager->SetUserInitialization(physics);
+  runManager->SetUserInitialization(new ActionInitialization);
 
-  // Choose the Random engine and set seed
-  G4Random::setTheEngine(new CLHEP::RanecuEngine);
-  G4Random::setTheSeed(time(NULL));
-
-  G4RunManager* runManager = new G4RunManager;
-
-  runManager->SetUserInitialization(new GPD3D_PhysicsList());
-  auto det = new GPD3D_DetectorConstruction();
-  runManager->SetUserInitialization(det);
-  runManager->SetUserAction(new GPD3D_PrimaryGeneratorAction());
-
-  if (!macros.empty())
-    runManager->SetUserAction(new GPD3D_RunAction(macros.front()));
-  else
-    runManager->SetUserAction(new GPD3D_RunAction());
-
-  auto ea = new GPD3D_EventAction();
-  runManager->SetUserAction(ea);
-
-
-  runManager->SetUserAction(new GPD3D_SteppingAction(ea, det));
-  runManager->Initialize();
-
-  // Vis + UI manager
-  G4VisManager* visManager = new G4VisExecutive;
-  visManager->Initialize();
-
-  G4UImanager* UImanager = G4UImanager::GetUIpointer();
-
-  G4UIExecutive* ui = nullptr;
-  if (interactive) {
-    // Create Qt UI first
-    ui = new G4UIExecutive(argc, argv);
-  }
-
-  // Execute macros (default vis.mac included if you decided so)
-  for (const auto& macro : macros) {
-    UImanager->ApplyCommand("/control/execute " + macro);
-  }
-
-  // Start UI session last
-  if (ui) {
-    ui->SessionStart();
-    delete ui;
-    ui = nullptr;
-  }
-
-
-  delete visManager;
-  delete runManager;
-
-  auto end = std::chrono::high_resolution_clock::now();
-  std::chrono::duration<double> elapsed = end - start;
-  std::cout << "++++++++++++++TIME++++++++++++++" << std::endl;
-  std::cout << "Elapsed time: " << elapsed.count() << " seconds\n";
-
-  return 0;
+  G4VisExecutive vis("quiet");
+  vis.Initialize();
+  auto* ui = G4UImanager::GetUIpointer();
+  ui->SetMaxHistSize(100000);  // all commands are saved in the output
+  ui->ExecuteMacroFile(session ? "macros/vis.mac" : argv[1]);
+  const G4int status = ui->GetLastReturnCode();
+  if (session) session->SessionStart();
+  if (status != 0) G4cerr << "Macro failed with Geant4 status " << status << G4endl;
+  return status == 0 ? 0 : 1;
 }

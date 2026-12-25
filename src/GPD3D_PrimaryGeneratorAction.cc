@@ -1,389 +1,180 @@
 #include "GPD3D_PrimaryGeneratorAction.hh"
 
-#include "G4GeneralParticleSource.hh"
+#include "G4Event.hh"
+#include "G4LogicalVolume.hh"
+#include "G4Navigator.hh"
 #include "G4ParticleTable.hh"
-#include "G4ParticleDefinition.hh"
+#include "G4Polyhedron.hh"
+#include "G4PrimaryParticle.hh"
+#include "G4PrimaryVertex.hh"
+#include "G4Run.hh"
+#include "G4RunManager.hh"
 #include "G4SystemOfUnits.hh"
-#include "G4PhysicalConstants.hh"   // twopi, pi
-#include "G4GenericMessenger.hh"
-#include "G4ThreeVector.hh"
-#include "Randomize.hh"             // G4UniformRand()
+#include "G4Threading.hh"
+#include "G4TransportationManager.hh"
+#include "G4VPhysicalVolume.hh"
+#include "G4VSolid.hh"
+#include "Randomize.hh"
 
-#include <random>
+#include <algorithm>
 #include <cmath>
-#include <chrono>
 #include <fstream>
 #include <sstream>
-#include <vector>
-#include <algorithm>
-#include <stdexcept>
 
-// ---------------------------------------------------------
-// RNG for Gaussian beam spot
-// ---------------------------------------------------------
-static std::default_random_engine generator;
-static std::normal_distribution<double> gauss01(0.0, 1.0);
+namespace {
+const G4double kIntensity = 1. / (MeV * cm2 * s * steradian);
 
-// ---------------------------------------------------------
-// Helpers: cosine-law hemisphere around a normal (Lambertian)
-// ---------------------------------------------------------
-static void OrthonormalBasis(const G4ThreeVector& n, G4ThreeVector& e1, G4ThreeVector& e2)
+void Fatal(const G4String& message)
 {
-  // n assumed unit
-  const G4ThreeVector a = (std::fabs(n.z()) < 0.999) ? G4ThreeVector(0,0,1) : G4ThreeVector(0,1,0);
-  e1 = (n.cross(a)).unit();
-  e2 = (n.cross(e1)).unit();
+  G4Exception("GPD3D_PrimaryGeneratorAction", "Source", FatalException, message);
 }
 
-static G4ThreeVector SampleCosineHemisphere(const G4ThreeVector& n_in)
+// Between two points the flux is a power law F = F0 (E/E0)^(k-1); x = k ln(E1/E0).
+G4double Exponent(G4double e0, G4double f0, G4double e1, G4double f1)
 {
-  // Cosine-law on hemisphere: cos(theta)=sqrt(u)
-  const G4double u1 = G4UniformRand();
-  const G4double u2 = G4UniformRand();
-
-  const G4double cosA = std::sqrt(u1);
-  const G4double sinA = std::sqrt(1.0 - u1);
-  const G4double beta = twopi * u2;
-
-  G4ThreeVector e1, e2;
-  OrthonormalBasis(n_in, e1, e2);
-
-  const G4ThreeVector dir =
-      (sinA * std::cos(beta)) * e1 +
-      (sinA * std::sin(beta)) * e2 +
-      (cosA) * n_in;
-
-  return dir.unit();
+  return std::log(f1 / f0) + std::log(e1 / e0);
 }
 
-// ---------------------------------------------------------
-// Constructor / destructor
-// ---------------------------------------------------------
+G4double Integral(G4double e0, G4double f0, G4double e1, G4double f1)
+{
+  const G4double x = Exponent(e0, f0, e1, f1);
+  return f0 * e0 * std::log(e1 / e0) * (std::fabs(x) < 1e-9 ? 1. : std::expm1(x) / x);
+}
+}  // namespace
+
 GPD3D_PrimaryGeneratorAction::GPD3D_PrimaryGeneratorAction()
-: G4VUserPrimaryGeneratorAction(),
-  fGPS(new G4GeneralParticleSource()),
-  // Sphere 
-  m_useSphere(true),
-  m_sphereRadius(130.*mm),
-  m_sphereCenter(0.,0.,0.),
-  m_posThetaMin(0.0), // radians (0 = forward along +Z; pi = backward along -Z)
-  m_posThetaMax(CLHEP::pi), // radians (0 = forward along +Z; pi = backward along -Z)
-  // Spectrum energy from CSV file
-  m_useSpectrum(false), //default is to use campana .mac
-  m_spectrumFile(""),
-  // Beam controls (used when useSphere == false)
-  m_beamSigma(2.*mm),
-  m_beamCenter(0.,0.,0.),
-  m_beamZ(100.*mm),
- // GPS macro mode: if true, do not override GPS settings in C++; rely on /gps commands from macro
-  m_useGpsMacro(false),
-  // UI
-  m_genMessenger(nullptr)
+  : fMessenger(this, "/gpd3d/gen/", "Orbital background")
 {
-  // Seed RNG once
-  const auto seed = static_cast<unsigned>(
-      std::chrono::high_resolution_clock::now().time_since_epoch().count()
-  );
-  generator.seed(seed);
-
-  // Default GPS config (kept from your original)
-  auto* proton = G4ParticleTable::GetParticleTable()->FindParticle("proton");
-  fGPS->SetParticleDefinition(proton);
-  fGPS->GetCurrentSource()->GetEneDist()->SetMonoEnergy(100 * GeV);
-  fGPS->GetCurrentSource()->GetAngDist()->SetParticleMomentumDirection(G4ThreeVector(0., -1., 0.));
-  fGPS->GetCurrentSource()->GetPosDist()->SetPosDisType("Point");
-  fGPS->GetCurrentSource()->GetPosDist()->SetCentreCoords(G4ThreeVector(0., -100., 10.) * mm);
-
-  // Polarization fixed at 30 degrees in XY plane (kept as-is)
-  const G4double angle = 30.0 * CLHEP::pi / 180.0;
-  fGPS->GetCurrentSource()->SetParticlePolarization(G4ThreeVector(std::cos(angle), std::sin(angle), 0.0));
-
-  // UI commands
-  m_genMessenger = new G4GenericMessenger(this, "/gpd3d/gen/", "Primary generation controls");
-
-  // Sphere generation (4pi isotropic environment)
-  m_genMessenger->DeclareProperty("useSphere", m_useSphere,
-    "If true: generate primaries on a sphere with cosine-law inward directions.");
-  m_genMessenger->DeclarePropertyWithUnit("sphereRadius", "mm", m_sphereRadius,
-    "Sphere radius (must fit inside world).");
-  m_genMessenger->DeclarePropertyWithUnit("sphereCenter", "mm", m_sphereCenter,
-    "Sphere center (x y z mm).");
-  m_genMessenger->DeclareProperty("useGpsMacro", m_useGpsMacro,
-    "If true: do not override GPS settings in C++; rely on /gps commands from macro.");
-
-  // Beam controls (when useSphere == false)
-  m_genMessenger->DeclarePropertyWithUnit("beamSigma", "mm", m_beamSigma,
-    "Gaussian beam sigma (beam mode only).");
-  m_genMessenger->DeclarePropertyWithUnit("beamZ", "mm", m_beamZ,
-    "Beam source Z position (beam mode only).");
-  m_genMessenger->DeclarePropertyWithUnit("beamCenter", "mm", m_beamCenter,
-    "Beam center (x y z mm). For beam mode, x/y are used; z is ignored (use beamZ).");
-  m_genMessenger->DeclarePropertyWithUnit("posThetaMin", "rad", m_posThetaMin,
-    "Minimum polar angle (theta) for particle direction generation.");
-  m_genMessenger->DeclarePropertyWithUnit("posThetaMax", "rad", m_posThetaMax,
-    "Maximum polar angle (theta) for particle direction generation.");
-  // Energy spectrum controls
-  m_genMessenger->DeclareProperty("useSpectrum", m_useSpectrum,
-    "If true: sample primary energy from a CSV spectrum (log-log interpolation between points)."
-    " If false: use the mono-energy already configured in the GPS.");
-
-  // Use a method instead of DeclareProperty so we can reload immediately when changed from macro.
-  m_genMessenger->DeclareMethod("spectrumFile", &GPD3D_PrimaryGeneratorAction::SetSpectrumFile,
-    "CSV file path with 2 columns: energy_MeV, weight (arbitrary units). Lines starting with # are ignored.");
-
+  fMessenger.DeclareProperty("particle", fParticle, "Geant4 particle name.");
+  fMessenger.DeclareMethod("spectrum", &GPD3D_PrimaryGeneratorAction::LoadSpectrum,
+    "CSV: kinetic energy per particle [MeV], intensity [1/(MeV cm2 s sr)].");
+  fMessenger.DeclarePropertyWithUnit("thetaMin", "deg", fThetaMin, "Start of the zone, from the zenith.");
+  fMessenger.DeclarePropertyWithUnit("thetaMax", "deg", fThetaMax, "End of the zone, from the zenith.");
+  fMessenger.DeclarePropertyWithUnit("energyMin", "MeV", fEnergyMin, "Ignore lower energies.");
 }
 
-GPD3D_PrimaryGeneratorAction::~GPD3D_PrimaryGeneratorAction()
+void GPD3D_PrimaryGeneratorAction::LoadSpectrum(const G4String& path)
 {
-  delete m_genMessenger;
-  delete fGPS;
-}
-
-// ---------------------------------------------------------
-// GeneratePrimaries
-// ---------------------------------------------------------
-void GPD3D_PrimaryGeneratorAction::GeneratePrimaries(G4Event* anEvent)
-{
-  
-  // Pure GPS-from-macro mode: do not override pos/dir/energy
-  if (m_useGpsMacro) {
-    fGPS->GeneratePrimaryVertex(anEvent);
-    return;
-  }
-
-  // Optional: sample energy from spectrum every event
-  if (m_useSpectrum && !m_specCum.empty()) {
-    const G4double e = SampleSpectrumEnergy();
-    fGPS->GetCurrentSource()->GetEneDist()->SetMonoEnergy(e);
-  }
-
-  // --- Sphere mode: 4pi isotropic environment injection ---
-  if (m_useSphere) {
-    // --- Uniform point on sphere, restricted to theta in [m_posThetaMin, m_posThetaMax] ---
-    G4double tmin = m_posThetaMin;
-    G4double tmax = m_posThetaMax;
-
-    // Clamp and protect against bad user input
-    if (tmin < 0.0) tmin = 0.0;
-    if (tmax > CLHEP::pi) tmax = CLHEP::pi;
-    if (tmax <= tmin) { tmin = 0.0; tmax = CLHEP::pi; } // fallback: full sphere
-
-    // Sample cos(theta) uniformly between cos(tmax) and cos(tmin)
-    const G4double u = G4UniformRand();
-    const G4double v = G4UniformRand();
-
-    const G4double cosTmin = std::cos(tmax); // note: theta increases => cos decreases
-    const G4double cosTmax = std::cos(tmin);
-
-    const G4double cosT = cosTmin + u * (cosTmax - cosTmin);
-    const G4double sinT = std::sqrt(std::max(0.0, 1.0 - cosT*cosT));
-    const G4double phi  = twopi * v;
-
-    const G4ThreeVector rhat(sinT*std::cos(phi), sinT*std::sin(phi), cosT);
-    const G4ThreeVector pos = m_sphereCenter + m_sphereRadius * rhat;
-
-    // Inward normal toward center
-    const G4ThreeVector n_in = (m_sphereCenter - pos).unit();
-
-    // Cosine-law direction inward (correct for isotropic intensity crossing a surface)
-    const G4ThreeVector dir = SampleCosineHemisphere(n_in);
-
-    fGPS->GetCurrentSource()->GetPosDist()->SetPosDisType("Point");
-    fGPS->GetCurrentSource()->GetPosDist()->SetCentreCoords(pos);
-    fGPS->GetCurrentSource()->GetAngDist()->SetParticleMomentumDirection(dir);
-
-    fGPS->GeneratePrimaryVertex(anEvent);
-    return;
-  }
-
-  // --- Beam mode: Gaussian spot at fixed Z ---
-  const G4double x = m_beamCenter.x() + gauss01(generator) * m_beamSigma;
-  const G4double y = m_beamCenter.y() + gauss01(generator) * m_beamSigma;
-
-  const G4ThreeVector pos(x, y, m_beamZ);
-
-  fGPS->GetCurrentSource()->GetPosDist()->SetPosDisType("Point");
-  fGPS->GetCurrentSource()->GetPosDist()->SetCentreCoords(pos);
-
-  fGPS->GeneratePrimaryVertex(anEvent);
-}
-
-// ---------------------------------------------------------
-// Spectrum handling
-// ---------------------------------------------------------
-
-void GPD3D_PrimaryGeneratorAction::SetSpectrumFile(const G4String& path)
-{
-  m_spectrumFile = path;
-  LoadSpectrumFromCsv(m_spectrumFile);
-}
-
-void GPD3D_PrimaryGeneratorAction::LoadSpectrumFromCsv(const G4String& path)
-{
-  m_specE.clear();
-  m_specW.clear();
-  m_specSegA.clear();
-  m_specCum.clear();
-
-  if (path.empty()) return;
-
   std::ifstream in(path);
-  if (!in) {
-    G4Exception("GPD3D_PrimaryGeneratorAction::LoadSpectrumFromCsv",
-                "GPD3D_SPECTRUM_0001",
-                JustWarning,
-                ("Cannot open spectrum CSV: " + path).c_str());
-    return;
-  }
-
+  if (!in) Fatal("Cannot read spectrum " + path);
+  fSpectrum = path;
+  fEnergy.clear();
+  fFlux.clear();
   std::string line;
   while (std::getline(in, line)) {
-    // trim
-    const auto trim = [](const std::string& s) -> std::string {
-      const auto b = s.find_first_not_of(" \t\r\n");
-      if (b == std::string::npos) return "";
-      const auto e = s.find_last_not_of(" \t\r\n");
-      return s.substr(b, e - b + 1);
-    };
-
-    const auto startsWithHash = [](const std::string& s) -> bool {
-      for (char ch : s) {
-        if (ch == ' ' || ch == '\t') continue;
-        return ch == '#';
-      }
-      return false;
-    };
-
-    line = trim(line);
-    if (line.empty() || startsWithHash(line)) continue;
-
-    // Accept comma or whitespace separated; also accept ';' as comma
-    for (char& c : line) if (c == ';') c = ',';
-
-    double e = 0.0;
-    double w = 0.0;
-    {
-      std::stringstream ss(line);
-      std::string a, b;
-      if (!std::getline(ss, a, ',')) continue;
-      if (!std::getline(ss, b, ',')) {
-        // maybe whitespace separated
-        ss.clear();
-        ss.str(line);
-        if (!(ss >> e >> w)) continue;
-      } else {
-        try {
-          e = std::stod(trim(a));
-          w = std::stod(trim(b));
-        } catch (...) {
-          continue;
-        }
-      }
-    }
-
-    if (e <= 0.0 || w <= 0.0) continue;
-    m_specE.push_back(e * MeV); // CSV energy is interpreted as MeV
-    m_specW.push_back(w);
+    if (line.find_first_not_of(" \t\r") == std::string::npos || line[0] == '#') continue;
+    std::istringstream fields(line);
+    G4double e = 0., f = 0.;
+    char comma = 0;
+    if (!(fields >> e >> comma >> f) || comma != ',' || !(e > 0.) || !(f > 0.)
+        || !std::isfinite(e) || !std::isfinite(f)
+        || (!fEnergy.empty() && e * MeV <= fEnergy.back()))
+      Fatal("Need positive values with increasing energy in " + path + ": " + line);
+    fEnergy.push_back(e * MeV);
+    fFlux.push_back(f * kIntensity);
   }
-
-  if (m_specE.size() < 2) {
-    G4Exception("GPD3D_PrimaryGeneratorAction::LoadSpectrumFromCsv",
-                "GPD3D_SPECTRUM_0002",
-                JustWarning,
-               "Spectrum CSV must contain at least two (E_MeV, weight) points with positive values.");
-    m_specE.clear();
-    m_specW.clear();
-    return;
-  }
-
-  // Sort by energy
-  std::vector<std::size_t> idx(m_specE.size());
-  for (std::size_t i = 0; i < idx.size(); ++i) idx[i] = i;
-  std::sort(idx.begin(), idx.end(),
-            [&](std::size_t a, std::size_t b){ return m_specE[a] < m_specE[b]; });
-
-  std::vector<G4double> e2; e2.reserve(idx.size());
-  std::vector<G4double> w2; w2.reserve(idx.size());
-  for (auto i : idx) { e2.push_back(m_specE[i]); w2.push_back(m_specW[i]); }
-  m_specE.swap(e2);
-  m_specW.swap(w2);
-
-  // Build per-segment power-law exponent "a" for log-log interpolation and cumulative integral.
-  // Between (E0,W0) and (E1,W1): W(E) = k * E^a with a = ln(W1/W0)/ln(E1/E0)
-  // Segment integral: ∫ W(E) dE from E0..E1
-  const std::size_t nseg = m_specE.size() - 1;
-  m_specSegA.resize(nseg);
-  m_specCum.resize(nseg + 1);
-  m_specCum[0] = 0.0;
-
-  for (std::size_t i = 0; i < nseg; ++i) {
-    const G4double E0 = m_specE[i];
-    const G4double E1 = m_specE[i+1];
-    const G4double W0 = m_specW[i];
-    const G4double W1 = m_specW[i+1];
-
-    if (E1 <= E0 || W0 <= 0.0 || W1 <= 0.0) {
-      m_specSegA[i] = 0.0;
-      continue;
-    }
-
-    const G4double a = std::log(W1/W0) / std::log(E1/E0);
-    m_specSegA[i] = a;
-
-    // k = W0 / E0^a
-    const G4double k = W0 / std::pow(E0, a);
-    G4double segInt = 0.0;
-    if (std::fabs(a + 1.0) > 1e-14) {
-      segInt = k / (a + 1.0) * (std::pow(E1, a + 1.0) - std::pow(E0, a + 1.0));
-    } else {
-      segInt = k * std::log(E1/E0);
-    }
-    if (segInt < 0.0) segInt = 0.0;
-    m_specCum[i+1] = m_specCum[i] + segInt;
-  }
-
-  // Normalize CDF
-  const G4double total = m_specCum.back();
-  if (total <= 0.0) {
-    G4Exception("GPD3D_PrimaryGeneratorAction::LoadSpectrumFromCsv",
-                "GPD3D_SPECTRUM_0003",
-                JustWarning,
-                "Spectrum integral is zero; check CSV weights.");
-    m_specE.clear();
-    m_specW.clear();
-    m_specSegA.clear();
-    m_specCum.clear();
-    return;
-  }
-  for (auto& c : m_specCum) c /= total;
+  if (fEnergy.size() < 2) Fatal("Need at least two points in " + path);
 }
 
-G4double GPD3D_PrimaryGeneratorAction::SampleSpectrumEnergy() const
+void GPD3D_PrimaryGeneratorAction::PrepareRun()
 {
-  // Assumes m_specCum is normalized and non-empty.
-  const G4double u = G4UniformRand();
+  if (fEnergy.empty()) Fatal("No spectrum: use /gpd3d/gen/spectrum");
+  if (!(0. <= fThetaMin && fThetaMin < fThetaMax && fThetaMax <= CLHEP::pi + 1e-9))
+    Fatal("Need 0 <= thetaMin < thetaMax <= 180 deg");
+  if (fEnergyMin >= fEnergy.back()) Fatal("energyMin is above the spectrum");
 
-  // Find segment i such that CDF[i] <= u < CDF[i+1]
-  auto it = std::upper_bound(m_specCum.begin(), m_specCum.end(), u);
-  std::size_t i = (it == m_specCum.begin()) ? 0 : (std::size_t)(it - m_specCum.begin() - 1);
-  if (i >= m_specE.size() - 1) i = m_specE.size() - 2;
-
-  const G4double c0 = m_specCum[i];
-  const G4double c1 = m_specCum[i+1];
-  // t is the local fraction of the segment: u=c0 means t=0, and u=c1 means t=1
-  const G4double t = (c1 > c0) ? (u - c0) / (c1 - c0) : 0.0; // local [0,1]
-
-  const G4double E0 = m_specE[i];
-  const G4double E1 = m_specE[i+1];
-  const G4double a  = m_specSegA[i];
-
-  // Invert ∫E0..E W(E)dE for a power-law segment.
-  if (std::fabs(a + 1.0) > 1e-14) {
-    const G4double p0 = std::pow(E0, a + 1.0);
-    const G4double p1 = std::pow(E1, a + 1.0);
-    const G4double p  = p0 + t * (p1 - p0);
-    return std::pow(p, 1.0 / (a + 1.0));
+  fE = fEnergy;
+  fF = fFlux;
+  if (fEnergyMin > fEnergy.front()) {  // start at energyMin, interpolating the flux there
+    const auto i = std::upper_bound(fEnergy.begin(), fEnergy.end(), fEnergyMin) - fEnergy.begin();
+    const G4double t = std::log(fEnergyMin / fEnergy[i - 1]) / std::log(fEnergy[i] / fEnergy[i - 1]);
+    fE.erase(fE.begin(), fE.begin() + i - 1);
+    fF.erase(fF.begin(), fF.begin() + i - 1);
+    fE[0] = fEnergyMin;
+    fF[0] *= std::pow(fF[1] / fF[0], t);
   }
-  // a == -1 -> W(E) ~ 1/E, integral ~ ln(E)
-  return E0 * std::exp(t * std::log(E1/E0));
+  fCdf = {0.};
+  for (std::size_t i = 1; i < fE.size(); ++i)
+    fCdf.push_back(fCdf.back() + Integral(fE[i - 1], fF[i - 1], fE[i], fF[i]));
+}
+
+G4double GPD3D_PrimaryGeneratorAction::SampleEnergy() const
+{
+  const G4double u = G4UniformRand() * fCdf.back();
+  const auto i = std::clamp<std::size_t>(
+    std::upper_bound(fCdf.begin(), fCdf.end(), u) - fCdf.begin(), 1, fCdf.size() - 1);
+  const G4double t = (u - fCdf[i - 1]) / (fCdf[i] - fCdf[i - 1]);
+  const G4double span = std::log(fE[i] / fE[i - 1]);
+  const G4double x = Exponent(fE[i - 1], fF[i - 1], fE[i], fF[i]);
+  return fE[i - 1] * std::exp(span * (std::fabs(x) < 1e-9 ? t : std::log1p(t * std::expm1(x)) / x));
+}
+
+void GPD3D_PrimaryGeneratorAction::EncloseGeometry()
+{
+  const auto* world = G4TransportationManager::GetTransportationManager()
+                        ->GetNavigatorForTracking()->GetWorldVolume()->GetLogicalVolume();
+  // Points on the surface of every volume placed in the world.
+  std::vector<G4ThreeVector> points;
+  for (std::size_t i = 0; i < world->GetNoDaughters(); ++i) {
+    const auto* volume = world->GetDaughter(i);
+    const auto* surface = volume->GetLogicalVolume()->GetSolid()->GetPolyhedron();
+    const G4RotationMatrix rotation = volume->GetObjectRotationValue();
+    for (int k = 1; surface && k <= surface->GetNoVertices(); ++k)
+      points.push_back(rotation * G4ThreeVector(surface->GetVertex(k)) + volume->GetObjectTranslation());
+  }
+  if (points.empty()) Fatal("The world is empty");
+
+  // Smallest sphere around them: the centre moves towards the farthest point, less and less.
+  const auto farthest = [&points, this] {
+    return *std::max_element(points.begin(), points.end(), [this](const auto& a, const auto& b) {
+      return (a - fCentre).mag2() < (b - fCentre).mag2();
+    });
+  };
+  fCentre = points[0];
+  for (int step = 2; step < 10000; ++step) fCentre += (farthest() - fCentre) / step;
+  fRadius = 1.001 * (farthest() - fCentre).mag();
+
+  std::ostringstream sphere;
+  sphere << "Source sphere: centre " << fCentre / mm << " mm, radius " << fRadius / mm << " mm";
+  if (world->GetSolid()->Inside(fCentre) != kInside || world->GetSolid()->DistanceToOut(fCentre) <= fRadius)
+    Fatal("The world is too small. " + sphere.str());
+  if (G4Threading::IsMasterThread()) G4cout << sphere.str() << G4endl;
+}
+
+G4double GPD3D_PrimaryGeneratorAction::Rate()
+{
+  if (fRadius == 0.) EncloseGeometry();
+  PrepareRun();
+  const G4double solidAngle = CLHEP::twopi * (std::cos(fThetaMin) - std::cos(fThetaMax)) * steradian;
+  return CLHEP::pi * fRadius * fRadius * solidAngle * fCdf.back();
+}
+
+void GPD3D_PrimaryGeneratorAction::GeneratePrimaries(G4Event* event)
+{
+  if (fRadius == 0.) EncloseGeometry();
+  const G4int run = G4RunManager::GetRunManager()->GetCurrentRun()->GetRunID();
+  if (run != fRun) {  // the macro may have changed the settings since the last run
+    PrepareRun();
+    fRun = run;
+  }
+
+  G4ThreeVector origin;  // unit vector towards where the particle comes from
+  const G4double cosTheta =
+    std::cos(fThetaMax) + G4UniformRand() * (std::cos(fThetaMin) - std::cos(fThetaMax));
+  origin.setRThetaPhi(1., std::acos(cosTheta), CLHEP::twopi * G4UniformRand());
+
+  // Uniform over a disc of the sphere's radius facing that direction, then back onto the sphere.
+  G4ThreeVector start;
+  start.setRhoPhiZ(fRadius * std::sqrt(G4UniformRand()), CLHEP::twopi * G4UniformRand(), 0.);
+  start.rotateUz(origin);
+  start += origin * std::sqrt(std::max(0., fRadius * fRadius - start.mag2()));
+
+  auto* definition = G4ParticleTable::GetParticleTable()->FindParticle(fParticle);
+  if (!definition) Fatal("Unknown particle " + fParticle);
+  auto* particle = new G4PrimaryParticle(definition);
+  particle->SetKineticEnergy(SampleEnergy());
+  particle->SetMomentumDirection(-origin);
+  auto* vertex = new G4PrimaryVertex(fCentre + start, 0.);
+  vertex->SetPrimary(particle);
+  event->AddPrimaryVertex(vertex);
 }

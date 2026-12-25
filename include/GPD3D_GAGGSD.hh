@@ -1,51 +1,23 @@
-/*!
-  @file
-  @brief Gas cell sensitive detector definition.
-*/
-
 #ifndef GPD3D_GAGGSD_HH
 #define GPD3D_GAGGSD_HH
 
+#include "GPD3D_EnergySD.hh"
+
+#include <utility>
 #include <vector>
 
-#include "G4VSensitiveDetector.hh"
-
-#include "GPD3D_GAGGHit.hh"
-
-
-class G4Step;
-class G4HCofThisEvent;
-
-//! Class representing the gas cell sensitive detector.
-/*!
-  The hits are accounted in hits in ProcessHits() function which is called
-  by Geant4 kernel at each step. A hit is created with each step with non zero
-  energy deposit.
- */
-class GPD3D_GAGGSD : public G4VSensitiveDetector
+/// A GAGG volume: besides the total, writes its energy pulses with their time, at any time.
+class GPD3D_GAGGSD : public GPD3D_EnergySD
 {
-  public:
-    
-    //! Constructor.
-    GPD3D_GAGGSD(const G4String& name,
-                  const G4String& hitsCollectionName);
-    
-    //! Destructor.
-    virtual ~GPD3D_GAGGSD();
-    
-    //! Overloaded method that creates the hits collection.
-    virtual void Initialize(G4HCofThisEvent* hitCollection);
-    
-    //! Overloaded process-hits method.
-    virtual G4bool ProcessHits(G4Step* step, G4TouchableHistory* history);
-    
-    //! Overloaded end-of-event method.
-    virtual void EndOfEvent(G4HCofThisEvent* hitCollection);
+public:
+  GPD3D_GAGGSD(const G4String& name, G4int part) : GPD3D_EnergySD(name), fPart(part) {}
+  void Initialize(G4HCofThisEvent* hits) override;
+  G4bool ProcessHits(G4Step* step, G4TouchableHistory* history) override;
+  void EndOfEvent(G4HCofThisEvent*) override;
 
-  private:
-    
-    //! The hits collection.
-    GPD3D_GAGGHitsCollection* m_hitsCollection;
+private:
+  G4int fPart;  // 0: wall, 1: cap
+  std::vector<std::pair<G4double, G4double>> fDeposits;  // time, energy
 };
 
-#endif //GPD3D_GAGGSD_HH
+#endif

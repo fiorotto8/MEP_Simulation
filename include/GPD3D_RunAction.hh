@@ -2,26 +2,21 @@
 #define GPD3D_RUNACTION_HH
 
 #include "G4UserRunAction.hh"
-#include "G4Run.hh"
-#include "globals.hh"
-#include "G4CsvAnalysisManager.hh"
-// #include "g4root.hh"
 
+class GPD3D_PrimaryGeneratorAction;
+
+/// ROOT output, one file per run. Trees: 0 events, 1 run, 2 gas, 3 gagg.
 class GPD3D_RunAction : public G4UserRunAction
 {
-  public:
-    GPD3D_RunAction();
-    GPD3D_RunAction(const char *);
-    virtual ~GPD3D_RunAction();
+public:
+  explicit GPD3D_RunAction(GPD3D_PrimaryGeneratorAction* source);
+  void BeginOfRunAction(const G4Run*) override;
+  void EndOfRunAction(const G4Run* run) override;
 
-    // method from the base class
-    virtual void BeginOfRunAction(const G4Run*);
-    virtual void EndOfRunAction(const G4Run*);
+private:
+  void DescribeRun(const G4Run* run);
 
-    void SetAnalysis();
-
-  private:
-    G4String fName;
+  GPD3D_PrimaryGeneratorAction* fSource;
 };
 
 #endif

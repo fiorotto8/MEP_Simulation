@@ -1,13 +1,8 @@
-gpd3d_geo1_ar_co2/build/*
-gpd3d_geo1_ar_co2/spectra/*
-gpd3d_geo1_ar_co2/run_outputs/*
-./run_output*
-*.png
+/build*/
+/output*/
+/run_outputs*/
+/.venv/
 *.root
-.vscode/*
-build/*
-debug/*
-plots/*
-__pycache__/*   
-build*/
-run_outputs*/
+.vscode/
+# Documentation, with the ESA proposal, stays local.
+/documentation/

@@ -1,0 +1,88 @@
+# Orbital background at 600 km, equatorial orbit, detector pointing to the zenith.
+# The Earth covers angles above 114 deg from the zenith. Spectra: Xie et al. 2021 (arXiv:2102.06475).
+# Run from the project folder: ./build/gpd3d macros/background.mac
+/run/numberOfThreads 16
+/run/initialize
+/random/setSeeds 104729 104730
+/control/shell mkdir -p output
+
+# Below 8 keV no cosmic X-ray crosses the plate on the collimator or the aluminium box.
+/gpd3d/gen/particle gamma
+/gpd3d/gen/spectrum spectra/CXB.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 114 deg
+/gpd3d/gen/energyMin 0.008 MeV
+/analysis/setFileName output/CXB.root
+/run/beamOn 200000000
+
+/gpd3d/gen/particle gamma
+/gpd3d/gen/spectrum spectra/photonAlbedo.csv
+/gpd3d/gen/thetaMin 114 deg
+/gpd3d/gen/thetaMax 180 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/photonAlbedo.root
+/run/beamOn 20000000
+
+/gpd3d/gen/particle neutron
+/gpd3d/gen/spectrum spectra/neutronAlbedo.csv
+/gpd3d/gen/thetaMin 114 deg
+/gpd3d/gen/thetaMax 180 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/neutronAlbedo.root
+/run/beamOn 5000000
+
+/gpd3d/gen/particle proton
+/gpd3d/gen/spectrum spectra/primaryProtons.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 114 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/primaryProtons.root
+/run/beamOn 1000000
+
+/gpd3d/gen/particle e-
+/gpd3d/gen/spectrum spectra/primaryElectrons.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 114 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/primaryElectrons.root
+/run/beamOn 1000000
+
+/gpd3d/gen/particle e+
+/gpd3d/gen/spectrum spectra/primaryPositrons.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 114 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/primaryPositrons.root
+/run/beamOn 1000000
+
+/gpd3d/gen/particle alpha
+/gpd3d/gen/spectrum spectra/primaryAlpha.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 114 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/primaryAlpha.root
+/run/beamOn 1000000
+
+/gpd3d/gen/particle proton
+/gpd3d/gen/spectrum spectra/secondaryProtonsEquator.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 180 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/secondaryProtonsEquator.root
+/run/beamOn 1000000
+
+/gpd3d/gen/particle e-
+/gpd3d/gen/spectrum spectra/secondaryElectronsEquator.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 180 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/secondaryElectronsEquator.root
+/run/beamOn 1000000
+
+/gpd3d/gen/particle e+
+/gpd3d/gen/spectrum spectra/secondaryPositronsEquator.csv
+/gpd3d/gen/thetaMin 0 deg
+/gpd3d/gen/thetaMax 180 deg
+/gpd3d/gen/energyMin 0 MeV
+/analysis/setFileName output/secondaryPositronsEquator.root
+/run/beamOn 1000000
